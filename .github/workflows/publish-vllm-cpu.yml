@@ -1,0 +1,144 @@
+name: Publish vLLM CPU Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      vllm_tag:
+        description: vLLM tag to build and publish
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: publish-vllm-cpu-${{ inputs.vllm_tag }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare release metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      image_name: ${{ steps.meta.outputs.image_name }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      amd64_tag: ${{ steps.meta.outputs.amd64_tag }}
+      arm64_tag: ${{ steps.meta.outputs.arm64_tag }}
+    steps:
+      - name: Validate upstream tag and compute image metadata
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.vllm_tag }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${INPUT_TAG}" ]]; then
+            echo "vllm_tag input must not be empty" >&2
+            exit 1
+          fi
+
+          git ls-remote --exit-code --refs --tags https://github.com/vllm-project/vllm "refs/tags/${INPUT_TAG}" >/dev/null
+
+          image_name="ghcr.io/$(echo "${REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+
+          {
+            echo "image_name=${image_name}"
+            echo "release_tag=${INPUT_TAG}"
+            echo "amd64_tag=${INPUT_TAG}-amd64"
+            echo "arm64_tag=${INPUT_TAG}-arm64"
+          } >> "${GITHUB_OUTPUT}"
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout vLLM source
+        uses: actions/checkout@v4
+        with:
+          repository: vllm-project/vllm
+          ref: ${{ needs.prepare.outputs.release_tag }}
+          fetch-depth: 1
+          path: upstream/vllm
+
+      - name: Ensure Dockerfile.cpu exists for this tag
+        run: |
+          set -euo pipefail
+          test -f upstream/vllm/docker/Dockerfile.cpu || {
+            echo "docker/Dockerfile.cpu is not available in vllm tag ${{ needs.prepare.outputs.release_tag }}" >&2
+            exit 1
+          }
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: upstream/vllm
+          file: upstream/vllm/docker/Dockerfile.cpu
+          target: vllm-openai
+          platforms: ${{ matrix.platform }}
+          pull: true
+          push: true
+          provenance: false
+          tags: ${{ needs.prepare.outputs.image_name }}:${{ matrix.arch == 'amd64' && needs.prepare.outputs.amd64_tag || needs.prepare.outputs.arm64_tag }}
+          cache-from: type=gha,scope=vllm-cpu-${{ matrix.arch }}
+          cache-to: type=gha,scope=vllm-cpu-${{ matrix.arch }},mode=max
+
+  manifest:
+    name: Publish manifest
+    needs:
+      - prepare
+      - build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Create multi-arch manifest
+        env:
+          IMAGE_NAME: ${{ needs.prepare.outputs.image_name }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          AMD64_TAG: ${{ needs.prepare.outputs.amd64_tag }}
+          ARM64_TAG: ${{ needs.prepare.outputs.arm64_tag }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create \
+            --tag "${IMAGE_NAME}:${RELEASE_TAG}" \
+            "${IMAGE_NAME}:${AMD64_TAG}" \
+            "${IMAGE_NAME}:${ARM64_TAG}"
+
+      - name: Inspect published manifest
+        env:
+          IMAGE_NAME: ${{ needs.prepare.outputs.image_name }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools inspect "${IMAGE_NAME}:${RELEASE_TAG}"
