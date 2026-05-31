@@ -97,6 +97,8 @@ jobs:
           context: upstream/vllm
           file: upstream/vllm/docker/Dockerfile.cpu
           target: vllm-openai
+          build-args: |
+            max_jobs=4
           platforms: ${{ matrix.platform }}
           pull: true
           push: true
